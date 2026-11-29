@@ -1,6 +1,6 @@
 // Copyright 2026 Ix Infrastructure Inc.
 
-import { IxCommandError, runIxJson, ToolContext, toolDirectory } from "./base.ts";
+import { IxCommandError, parseIxJson, runIxJson, stripAnsi, ToolContext, toolDirectory } from "./base.ts";
 
 export const name = "ix-history";
 export const description =
@@ -67,7 +67,16 @@ export async function execute(params: Params, context: ToolContext): Promise<str
 
   if (include.includes("decisions") || include.includes("briefing")) {
     const found = params.topic ? await fetchDecisions(params.topic, dir) : null;
-    sections.push(formatDecisions(found ?? rows<Decision>(briefingData.recentDecisions)));
+    if (found && "error" in found) {
+      sections.push(
+        `**Decisions on this topic:** could not be listed — ${found.error}`,
+        "The briefing's decisions below are not filtered by topic.",
+        ""
+      );
+    }
+    sections.push(
+      formatDecisions(found && "decisions" in found ? found.decisions : rows<Decision>(briefingData.recentDecisions))
+    );
   }
 
   if (include.includes("bugs") || include.includes("briefing")) {
@@ -117,27 +126,63 @@ function titleOf(record: Named): string {
   return record.title || record.name || record.attrs?.title || "(untitled)";
 }
 
+type DecisionsResult = { decisions: Decision[] } | { error: string };
+
 /**
- * The decisions on `topic`, or null when they could not be listed, so the
- * caller can fall back to the briefing's.
+ * The decisions on `topic`, or why they could not be listed.
  *
- * Ix Pro after 0.2.0 lists them with `ix decide list`; 0.2.0 and older have
- * only `ix decisions`. Pro 0.2.0's `decide` records a decision, but this call
- * cannot: it requires `--rationale` and has no `--topic`, so ix rejects it.
- * Both commands print a bare array; `{"decisions": [...]}` is accepted too.
+ * Ix Pro 0.2.0 and older have `ix decisions`; newer Pro replaced it with
+ * `ix decide list`. `ix decisions` always runs first, and `ix decide list` only
+ * when ix says it has no such command, not after any other error (a backend
+ * that is down, a timeout): Pro 0.2.0 has no `list` subcommand, and its
+ * `ix decide` records decisions. Both commands print a bare array;
+ * `{"decisions": [...]}` is accepted too.
  */
-async function fetchDecisions(topic: string, dir: string): Promise<Decision[] | null> {
-  for (const command of [["decide", "list"], ["decisions"]]) {
+async function fetchDecisions(topic: string, dir: string): Promise<DecisionsResult> {
+  const options = ["--topic", topic, "--format", "json"];
+  try {
+    return readDecisions(await runIxJson<unknown>(["decisions", ...options], { cwd: dir }));
+  } catch (error) {
+    if (!isUnknownDecisions(error)) return { error: errorDetail(error) };
+  }
+  try {
+    return readDecisions(await runIxJson<unknown>(["decide", "list", ...options], { cwd: dir }));
+  } catch (error) {
+    return { error: errorDetail(error) };
+  }
+}
+
+/** ix exited non-zero because it has no `decisions` command. */
+function isUnknownDecisions(error: unknown): boolean {
+  return (
+    error instanceof IxCommandError &&
+    typeof error.exitCode === "number" &&
+    /^error: unknown command 'decisions'/m.test(stripAnsi(error.message))
+  );
+}
+
+function readDecisions(parsed: unknown): DecisionsResult {
+  const list = isRecord(parsed) ? parsed.decisions : parsed;
+  if (Array.isArray(list)) return { decisions: rows<Decision>(list) };
+  return { error: recordMessage(parsed) ?? "ix printed no list of decisions" };
+}
+
+/** The message of an Ix error record, which a failed `--format json` run prints on stdout. */
+function recordMessage(value: unknown): string | undefined {
+  if (!isRecord(value) || typeof value.error !== "string") return undefined;
+  return typeof value.message === "string" ? value.message : value.error;
+}
+
+function errorDetail(error: unknown): string {
+  if (error instanceof IxCommandError && error.stdout.trim()) {
     try {
-      const parsed = await runIxJson<unknown>([...command, "--topic", topic, "--format", "json"], { cwd: dir });
-      const list = isRecord(parsed) ? parsed.decisions : parsed;
-      if (Array.isArray(list)) return rows<Decision>(list);
-    } catch (error) {
-      // A hung backend would hang the second command as well.
-      if (error instanceof IxCommandError && error.timedOut) return null;
+      const message = recordMessage(parseIxJson<unknown>(error.stdout));
+      if (message) return message;
+    } catch {
+      // Not a record: use what ix said on stderr.
     }
   }
-  return null;
+  return stripAnsi(error instanceof Error ? error.message : String(error));
 }
 
 function formatDecisions(decisions: Decision[]): string {

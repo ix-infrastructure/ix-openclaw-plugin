@@ -2,7 +2,7 @@
 
 // ix-history with Ix Pro: which command lists decisions, and the fields Pro
 // prints. Pro 0.2.0 and older have `ix decisions`; newer Pro replaced it with
-// `ix decide list`. The records below are synthetic, shaped like Pro's output;
+// `ix decide list`, which must only run when ix has no `decisions` command. The records below are synthetic, shaped like Pro's output;
 // nothing here runs a real Ix Pro.
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -23,9 +23,9 @@ const BRIEFING = {
 const NODES = [
   { id: "d1", kind: "decision", name: "Keep hooks read-only", attrs: { rationale: "Hooks run on every call" } },
 ];
-const UNKNOWN = { exit: 1, stderr: "error: unknown command" };
-// What Pro 0.2.0 says to `ix decide list --topic ...`.
-const OLD_DECIDE = { exit: 1, stderr: "error: required option '--rationale <text>' not specified" };
+const UNKNOWN = { exit: 1, stderr: "error: unknown command 'decisions'" };
+// Answers, so a call that should not happen shows up only in the call log.
+const NEVER = { body: NODES };
 
 /** Run ix-history against a fake ix: `answers` is keyed by command. */
 async function history(params, answers) {
@@ -64,49 +64,75 @@ test("Pro is detected with a null revision, and its field names are read", async
   assert.match(output, /- Importer plan \(pl1\)/);
 });
 
-test("newer Pro: a topic uses `ix decide list` only, whatever `include` says", async () => {
+test("newer Pro: `ix decide list` runs only after `decisions` is unknown, whatever `include` says", async () => {
   for (const include of [["briefing"], ["decisions"]]) {
-    const { output, calls } = await history(
-      { topic: "hooks", include },
-      { briefing: { body: BRIEFING }, "decide list": { body: NODES }, decisions: UNKNOWN }
-    );
-    assert.match(output, /- Keep hooks read-only\n {2}Hooks run on every call/);
-    assert.doesNotMatch(output, /From the briefing/);
-    assert.deepEqual(calls, ["briefing --format json", "decide list --topic hooks --format json"]);
+    for (const body of [NODES, { decisions: NODES }]) {
+      const { output, calls } = await history(
+        { topic: "hooks", include },
+        { briefing: { body: BRIEFING }, decisions: UNKNOWN, "decide list": { body } }
+      );
+      assert.match(output, /- Keep hooks read-only\n {2}Hooks run on every call/);
+      assert.doesNotMatch(output, /From the briefing|could not be listed/);
+      assert.deepEqual(calls, [
+        "briefing --format json",
+        "decisions --topic hooks --format json",
+        "decide list --topic hooks --format json",
+      ]);
+    }
   }
 });
 
-test("Pro 0.2.0: falls back to `ix decisions`, in either shape, and never passes --rationale", async () => {
+test("Pro 0.2.0: `ix decisions` answers, in either shape, and `ix decide` never runs", async () => {
   for (const body of [NODES, { decisions: NODES }]) {
     const { output, calls } = await history(
       { topic: "hooks" },
-      { briefing: { body: BRIEFING }, "decide list": OLD_DECIDE, decisions: { body } }
+      { briefing: { body: BRIEFING }, decisions: { body }, "decide list": NEVER }
     );
     assert.match(output, /- Keep hooks read-only/);
-    assert.doesNotMatch(output, /From the briefing/);
-    assert.equal(calls.at(-1), "decisions --topic hooks --format json");
-    assert.ok(calls.every((call) => !call.includes("--rationale")));
+    assert.deepEqual(calls, ["briefing --format json", "decisions --topic hooks --format json"]);
   }
 });
 
 test("no decisions on a topic is none, not the briefing's", async () => {
-  const { output } = await history(
+  const { output, calls } = await history(
     { topic: "hooks", include: ["decisions"] },
-    { briefing: { body: BRIEFING }, "decide list": { body: [] } }
+    { briefing: { body: BRIEFING }, decisions: { body: [] }, "decide list": NEVER }
   );
   assert.match(output, /\*\*Recent decisions:\*\* none/);
   assert.doesNotMatch(output, /From the briefing/);
+  assert.equal(calls.length, 2);
 });
 
-test("both commands failing, or an error record, shows the briefing's decisions", async () => {
-  const failed = { exit: 1, body: { error: "backend_unreachable", message: "no backend" } };
-  for (const answer of [failed, { ...failed, exit: 0 }]) {
-    const { output } = await history(
+test("any other error is shown and `ix decide` never runs", async () => {
+  const record = { error: "backend_unreachable", message: "no backend" };
+  for (const [answer, shown] of [
+    [{ exit: 1, body: record }, /could not be listed — no backend/],
+    [{ body: record }, /could not be listed — no backend/],
+    [{ exit: 1, stderr: "error: unknown option '--topic'" }, /could not be listed — error: unknown option '--topic'/],
+    [{ exit: 1, stderr: "error: unknown command 'decision'" }, /could not be listed — error: unknown command 'decision'/],
+  ]) {
+    const { output, calls } = await history(
       { topic: "hooks" },
-      { briefing: { body: BRIEFING }, "decide list": answer, decisions: answer }
+      { briefing: { body: BRIEFING }, decisions: answer, "decide list": NEVER }
     );
+    assert.match(output, shown);
+    assert.match(output, /not filtered by topic\.\n/);
     assert.match(output, /- From the briefing/);
+    assert.deepEqual(calls, ["briefing --format json", "decisions --topic hooks --format json"]);
   }
+});
+
+test("an error from `ix decide list` is shown too", async () => {
+  const { output } = await history(
+    { topic: "hooks" },
+    {
+      briefing: { body: BRIEFING },
+      decisions: UNKNOWN,
+      "decide list": { exit: 1, body: { error: "backend_unreachable", message: "no backend" } },
+    }
+  );
+  assert.match(output, /could not be listed — no backend/);
+  assert.match(output, /- From the briefing/);
 });
 
 test("without Pro it says so and lists nothing", async () => {
