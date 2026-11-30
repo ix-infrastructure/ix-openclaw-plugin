@@ -38,7 +38,7 @@ export interface IxLaunch {
   options: {
     windowsVerbatimArguments?: boolean;
     windowsHide?: boolean;
-    /** Set only for the cmd.exe route; otherwise the child inherits the environment. */
+    /** Set only for the cmd.exe route and git on Windows; otherwise the child inherits the environment. */
     env?: Record<string, string | undefined>;
   };
 }
@@ -132,6 +132,22 @@ export function ixLaunch(args: readonly string[], host?: LaunchHost): IxLaunch {
       };
     }
   }
+}
+
+/**
+ * How to run `git <args>`. On POSIX, by bare name as before. On Windows, by
+ * the absolute path of `git.exe` on PATH: a bare name is looked up in the
+ * working directory, which can be the user's workspace, before PATH. A
+ * `git.cmd`/`git.bat` does not count, as cmd.exe could interpret the
+ * arguments. Throws IxLaunchError ("ENOENT") when there is no `git.exe`.
+ */
+export function gitLaunch(args: readonly string[], host?: LaunchHost): IxLaunch {
+  const h = host ?? defaultHost();
+  if (h.platform !== "win32") return { file: "git", args: [...args], options: {} };
+  const file = findOnPath(h, "git", [".exe"]);
+  if (!file) throw new IxLaunchError("spawn git ENOENT: git.exe was not found on PATH", "ENOENT");
+  // Nor should a bare name git starts in turn come from the working directory.
+  return { file, args: [...args], options: { windowsHide: true, env: cmdEnv(h.env) } };
 }
 
 /**

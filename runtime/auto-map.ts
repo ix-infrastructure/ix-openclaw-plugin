@@ -33,7 +33,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { parseIxJson, runIx } from "../tools/base.ts";
-import { type IxLaunch, ixLaunch } from "../tools/ix-command.ts";
+import { gitLaunch, type IxLaunch, ixLaunch } from "../tools/ix-command.ts";
 
 const DEFAULT_DEBOUNCE_SECONDS = 300;
 const GIT_TIMEOUT_MS = 5_000;
@@ -79,11 +79,17 @@ function canonical(path: string): string {
 }
 
 function gitToplevel(projectDir: string): Promise<string | null> {
+  let launch: IxLaunch;
+  try {
+    launch = gitLaunch(["-C", projectDir, "rev-parse", "--show-toplevel"]);
+  } catch {
+    return Promise.resolve(null); // no git.exe on PATH (Windows)
+  }
   return new Promise((resolve) => {
     execFile(
-      "git",
-      ["-C", projectDir, "rev-parse", "--show-toplevel"],
-      { timeout: GIT_TIMEOUT_MS },
+      launch.file,
+      launch.args,
+      { timeout: GIT_TIMEOUT_MS, ...launch.options },
       (error, stdout) => {
         const top = stdout?.trim();
         resolve(error || !top ? null : top);

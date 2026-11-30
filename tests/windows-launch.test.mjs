@@ -13,14 +13,15 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { autoMapSpawnOptions } from "../dist/runtime/auto-map.js";
+import { autoMapSpawnOptions, resolveProjectRoot } from "../dist/runtime/auto-map.js";
 import { runIx } from "../dist/tools/base.js";
-import { IxLaunchError, ixLaunch, quoteForCmd } from "../dist/tools/ix-command.js";
+import { gitLaunch, IxLaunchError, ixLaunch, quoteForCmd } from "../dist/tools/ix-command.js";
 
 const isWindows = process.platform === "win32";
 
@@ -235,6 +236,44 @@ test("Windows: no ix on PATH is ENOENT, never a lookup in the working directory"
   });
 });
 
+test("POSIX: git is started by bare name with the argv untouched", () => {
+  const args = ["-C", "/a b", "rev-parse"];
+  const host = { platform: "linux", env: {}, execPath: "/usr/bin/node", isFile: () => false, readFile: () => null };
+  assert.deepEqual(gitLaunch(args, host), { file: "git", args, options: {} });
+});
+
+test("Windows: git is the absolute git.exe on PATH, never a relative entry or a .cmd", () => {
+  const host = winHost({
+    env: { PATH: ";.;tools;C:\\shims;C:\\Git\\cmd", PATHEXT: ".COM;.EXE;.BAT;.CMD", Foo: "bar" },
+    files: {
+      "git.exe": "",
+      ".\\git.exe": "",
+      "tools\\git.exe": "",
+      "C:\\shims\\git.cmd": "",
+      "C:\\Git\\cmd\\git.exe": "",
+    },
+  });
+  const args = ["-C", "C:\\a & b\\", "rev-parse"];
+  const launch = gitLaunch(args, host);
+  assert.equal(launch.file, "C:\\Git\\cmd\\git.exe");
+  assert.deepEqual(launch.args, args);
+  assert.equal(launch.options.windowsVerbatimArguments, undefined);
+  assert.equal(launch.options.env.NoDefaultCurrentDirectoryInExePath, "1");
+  assert.equal(launch.options.env.Foo, "bar");
+});
+
+test("Windows: no git.exe on PATH is ENOENT, never a bare git", () => {
+  const host = winHost({
+    env: { PATH: ".;C:\\shims" },
+    files: { "git.exe": "", ".\\git.exe": "", "C:\\shims\\git.cmd": "" },
+  });
+  assert.throws(() => gitLaunch(["--version"], host), (error) => {
+    assert.ok(error instanceof IxLaunchError);
+    assert.equal(error.code, "ENOENT");
+    return true;
+  });
+});
+
 // ── POSIX, real process ─────────────────────────────────────────────────────
 
 test("POSIX: runIx hands the argv to ix without a shell", { skip: isWindows }, async () => {
@@ -374,5 +413,36 @@ test("Windows: ix-health reports the version from an installer-layout ix.cmd", {
     });
   } finally {
     rmSync(fake.root, { recursive: true, force: true });
+  }
+});
+
+test("Windows: the project root comes from git on PATH, not a git.exe in the working directory", { skip: !isWindows }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ix-win-git-"));
+  const repo = path.join(dir, "repo");
+  const work = path.join(dir, "work");
+  mkdirSync(repo);
+  mkdirSync(work);
+  const git = gitLaunch(["init", "-q", repo]);
+  execFileSync(git.file, git.args, git.options);
+  // Any other program will do: it cannot print the repository root.
+  copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), path.join(work, "git.exe"));
+  const previous = process.cwd();
+  process.chdir(work);
+  try {
+    assert.deepEqual(await resolveProjectRoot(repo), { root: realpathSync(realpathSync.native(repo)) });
+  } finally {
+    process.chdir(previous);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Windows: without git.exe on PATH there is no project root", { skip: !isWindows }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ix-win-nogit-"));
+  try {
+    await withPath(dir, async () => {
+      assert.deepEqual(await resolveProjectRoot(dir), { reason: "not-git" });
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
