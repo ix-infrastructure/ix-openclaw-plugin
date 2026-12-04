@@ -44,7 +44,8 @@ async function importHostFunction(prefix, name) {
     if (!file.startsWith(prefix) || !/\.m?js$/.test(file)) continue;
     const source = readFileSync(path.join(openclawDist, file), "utf8");
     if (!source.includes(`function ${name}(`)) continue;
-    const alias = source.match(new RegExp(`export \\{[^}]*\\b${name} as (\\w+)`))?.[1];
+    // `export {` in readable builds, `export{` in minified ones (openclaw 2026.11.11).
+    const alias = source.match(new RegExp(`export\\s*\\{[^}]*\\b${name} as (\\w+)`))?.[1];
     if (!alias) continue;
     const mod = await import(pathToFileURL(path.join(openclawDist, file)).href);
     if (typeof mod[alias] === "function") return mod[alias];
